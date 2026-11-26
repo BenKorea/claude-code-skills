@@ -54,6 +54,9 @@ HWP_REFINE = pathlib.Path(os.path.expanduser(os.environ.get(
     "BRAINIFY_HWP_REFINE", "~/projects/2nd-brain/docker/parser-drain/hwp_refine.py")))
 
 # 2nd-brain-parser 가 파싱하는 확장자 (그 외는 첨부로만 보존, 본문 추출 안 함)
+# 암호화 판정기(2nd-brain repo, stdlib). parser-drain 의 mark_error() 와 **같은 잣대**를 쓴다.
+ENC_DETECT = pathlib.Path(os.path.expanduser(os.environ.get(
+    "BRAINIFY_ENC_DETECT", "~/projects/2nd-brain/docker/parser-drain/encrypted_detect.py")))
 AUDIO = {".m4a", ".mp3", ".wav", ".ogg", ".opus", ".aac", ".amr"}   # 폰 음성녹음 등 — parser-drain 오디오 루프(faster-whisper)가 refined.md 생산
 IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".jfif", ".heic", ".bmp", ".tif", ".tiff", ".gif"}  # 폰 사진·스캔·명판 등 — parser-drain 이미지 루프(MinerU OCR)가 <원본>_parse/ocr.json 생산 (2026-07-20: 사진 무인 편입 활성)
 PARSEABLE = {".pdf", ".docx", ".pptx", ".xlsx", ".hwp", ".hwpx", ".doc", ".ppt", ".xls",
@@ -286,6 +289,62 @@ def _item_parsing(item: pathlib.Path) -> bool:
     return item.is_file() and _parsing_now(item)
 
 
+# ── 암호화 첨부 (2026-11-20 신설) ──────────────────────────────────────────────
+# 암호·DRM 이 걸린 첨부는 **풀지 않는다**(vault CLAUDE.md §암호화 첨부). 암호는 보낸 사람의 민감도
+# 표시이고(환자 자료·개인정보), 풀면 평문 풀텍스트가 동기 폴더와 AI 컨텍스트로 퍼진다. 그래서 이것은
+# 파싱 실패(low)가 아니라 *결정*이다 — via: skipped-encrypted, 노트 `attachment_encrypted: true`.
+# 실측: 2024 CTN 환자 추적 엑셀(CDFV2 Encrypted)이 `File format not allowed` 로 떨어져 매 보고마다
+# '파싱오류 stub' 으로 남았다. 파서를 아무리 고쳐도 풀리지 않는 플래그였다.
+def _encrypted_kind(host_path: pathlib.Path) -> str:
+    """암호화면 종류(office-encrypted·fasoo-drm·hwp-password·zip-encrypted·pdf-password …), 아니면 ''."""
+    skipped = host_path.parent / (host_path.name + "_parse") / ".parse-skipped"
+    try:
+        if skipped.is_file():
+            s = skipped.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"^kind:\s*encrypted\s*$", s, re.M):
+                m = re.search(r"^encryption:\s*(\S+)", s, re.M)
+                return m.group(1) if m else "encrypted"
+    except OSError:
+        pass
+    if not ENC_DETECT.exists() or not host_path.is_file():
+        return ""
+    try:
+        r = subprocess.run(["python3", str(ENC_DETECT), str(host_path)],
+                           capture_output=True, text=True, timeout=60)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _encrypted_in(folder_or_file: pathlib.Path) -> list[dict]:
+    """편입 대상(스레드 폴더 또는 낱개 파일) 안의 암호화 첨부 목록 [{name, encryption}]."""
+    files = [folder_or_file] if folder_or_file.is_file() else (
+        sorted(c for c in folder_or_file.iterdir() if c.is_file()) if folder_or_file.is_dir() else [])
+    out = []
+    for f in files:
+        if f.name == "_thread.md" or f.name.startswith("."):
+            continue
+        k = _encrypted_kind(f)
+        if k:
+            out.append({"name": f.name, "encryption": k})
+    return out
+
+
+# 메일 본문에 적힌 **첨부 암호**를 가린다. 암호를 후속 문장·후속 메일로 알려 주는 일이 흔한데,
+# 그대로 두면 `_thread.md` 에 평문으로 남아 "풀지 않고 보관"이 무력해진다(파일과 열쇠가 같은 폴더).
+# 과검출을 피하려고 값의 모양을 좁힌다 — 키워드 뒤 가까이에 있는, **숫자나 특수문자가 섞인** ASCII
+# 토큰만. "비밀번호 변경 안내"·"password reset" 같은 일반 문장과 "생년월일 6자리" 같은 힌트는 남는다.
+_PW_RE = re.compile(
+    r"((?:비밀\s*번호|비번|암호|패스워드|열람\s*번호|pass\s*word|passwd|\bpw\b)"
+    r"(?:<[^>]{0,120}>|&nbsp;|[\s:：=\-–>\"'“”‘’\[\]()]|는|은|이|가|를|로|입니다|is|was){1,12}?)"
+    r"((?=[A-Za-z0-9!@#$%^&*_+~?-]*[0-9!@#$%^&*_+~?])[A-Za-z0-9!@#$%^&*_+~?-]{4,32})(?![A-Za-z0-9가-힣])",
+    re.I)
+
+
+def _redact_passwords(text: str) -> tuple[str, int]:
+    return _PW_RE.subn(lambda m: m.group(1) + "[암호 가림]", text)
+
+
 def _parse(host_path: pathlib.Path) -> dict:
     """파일 1개 → {via, markdown}. refined.md(refine 산출) 우선, 없으면 docling fallback.
     제외(백필 정책): xlsx 데이터=경량 stdlib 추출(docling X), 방대 reference PDF=on-demand page-Read."""
@@ -295,6 +354,11 @@ def _parse(host_path: pathlib.Path) -> dict:
     if _parsing_now(host_path):                                       # parser-drain 이 지금 이 파일을 파싱 중 — grace 와 무관하게 대기
         return {"via": "pending-drain", "markdown": "",
                 "reason": "parser-drain 파싱 진행 중(_parse/*.tmp + 잠금) — 완료 후 다음 틱에 처리"}
+    enc = _encrypted_kind(host_path)                                  # 암호화 — 풀지 않는다(결정). 어떤 파서로도 보내지 않음
+    if enc:
+        return {"via": "skipped-encrypted", "markdown": "", "encryption": enc,
+                "reason": f"암호화 첨부({enc}) — 풀지 않고 원본만 보관. 노트는 메일 본문만으로 요약하고 "
+                          "'첨부 내용 미확인'을 명시. commit 이 attachment_encrypted:true 를 붙인다"}
     if host_path.suffix.lower() in AUDIO:                             # 오디오 — docling N/A, 전사는 parser-drain(whisper)
         return {"via": "pending-transcription", "markdown": "",
                 "reason": "오디오 전사 대기 — parser-drain 오디오 루프(whisper venv 머신)가 refined.md 생산"}
@@ -410,13 +474,15 @@ def cmd_inspect(args) -> int:
         for att in sorted(item.iterdir()):
             if att.is_file() and att.suffix.lower() in PARSEABLE:
                 pr = _parse(att)
-                result["parts"].append({"name": att.name, "via": pr["via"], "markdown": pr["markdown"]})
+                result["parts"].append({"name": att.name, "via": pr["via"], "markdown": pr["markdown"],
+                                        **({"encryption": pr["encryption"], "reason": pr.get("reason", "")} if pr.get("encryption") else {})})
     else:  # 낱개 파일
         result["kind"] = "file"
         result["identifier"] = "sha:" + _sha256(item)
         result["message_count"] = 0
         pr = _parse(item)
-        result["parts"].append({"name": item.name, "via": pr["via"], "markdown": pr["markdown"]})
+        result["parts"].append({"name": item.name, "via": pr["via"], "markdown": pr["markdown"],
+                                **({"encryption": pr["encryption"], "reason": pr.get("reason", "")} if pr.get("encryption") else {})})
     result.update(_dedup(result["identifier"], result.get("message_count", 0)))
     # 갱신(stale)이면 기존 노트 본문을 함께 준다 — LLM 이 새 메시지를 반영하되
     # Dr. Ben 이 손으로 쓴 「내 생각」 등을 보존해 *병합*하도록. commit 은 이 노트를 제자리 갱신.
@@ -483,6 +549,18 @@ def cmd_commit(args) -> int:
         note = KNOWLEDGE / para / f"{name}.md"
         sources_field = f"sources/{para}/{name}/"
 
+    # 암호화 첨부 판정 — 모델이 깜빡해도 플래그가 붙도록 **기계적으로** 본다(이동 전 경로 기준).
+    encrypted = _encrypted_in(item)
+    redacted = 0
+    th = item / "_thread.md"
+    if item.is_dir() and th.exists():
+        # 본문에 적힌 첨부 암호를 가린다 — 캡처 단계(gmail-label-actions)가 이미 가렸어도 멱등.
+        try:
+            new, redacted = _redact_passwords(th.read_text(encoding="utf-8"))
+            if redacted:
+                th.write_text(new, encoding="utf-8")
+        except OSError:
+            pass
     dest_src.mkdir(parents=True, exist_ok=True)
     # 식별자 재도출
     if item.is_dir():
@@ -528,6 +606,9 @@ def cmd_commit(args) -> int:
         # 파싱 실패가 아니라 **파싱할 원본이 없음**. 파서를 아무리 고쳐도 해결되지 않으므로
         # parse_confidence:low 와 같은 통에 넣지 않는다(드레인 보고에서도 따로 센다).
         fm.append("source_missing: true")
+    if encrypted or getattr(args, "encrypted", False):
+        # 암호화 첨부를 풀지 않고 보관 중. 파싱 실패(low)와 다른 통 — 드레인 보고는 편입 때 한 번만 알린다.
+        fm.append("attachment_encrypted: true")
     fm += [
         "para_review: pending",           # 정책: 낙관 배치 → 주간 감사
         f"parse_confidence: {args.confidence or 'ok'}",
@@ -537,7 +618,8 @@ def cmd_commit(args) -> int:
     note.write_text("\n".join(fm) + body + "\n", encoding="utf-8")
     print(json.dumps({"ok": True, "note": str(note), "sources": str(dest_src),
                       "identifier": identifier, "message_count": msg_count,
-                      "updated": bool(updating)}, ensure_ascii=False))
+                      "updated": bool(updating),
+                      "encrypted_attachments": encrypted, "passwords_redacted": redacted}, ensure_ascii=False))
     return 0
 
 
@@ -560,6 +642,7 @@ def cmd_audit(args) -> int:
                                 "parse_confidence": fm.get("parse_confidence", ""),
                                 # 원본 부재 — 파싱 실패와 구분해 세라는 신호(소비자: drain-report.py).
                                 "source_missing": str(fm.get("source_missing", "")).lower() == "true",
+                                "attachment_encrypted": str(fm.get("attachment_encrypted", "")).lower() == "true",
                                 "gcontacts_review": gr,
                                 "title": fm.get("title", ""),
                                 "sources": fm.get("sources", "")})
@@ -695,6 +778,15 @@ def _refined_targets(fm: dict) -> list[dict]:
         #   둘을 구별하지 않던 때, 첨부 3개 중 hwp 1개만 실패한 노트가 ready:false 로 영구 대기했다
         #   (RAS6097 과기부 결과보고서 — 첨부 0건·zip 에 이은 세 번째 '영원히 안 풀리는 플래그').
         failed = (not ready) and perr.is_file()
+        # 암호화로 건너뛴 첨부(.parse-skipped, kind: encrypted) — 실패도 대기도 아닌 **종결**. renote 가
+        # 이걸 '아직 대기'로 보면 다른 첨부가 다 풀려도 노트가 영구 대기한다.
+        encrypted = False
+        if not ready:
+            try:
+                sk = pd / ".parse-skipped"
+                encrypted = sk.is_file() and bool(re.search(r"^kind:\s*encrypted\s*$", sk.read_text(encoding="utf-8", errors="replace"), re.M))
+            except OSError:
+                pass
         reason = ""
         if failed:
             try:
@@ -704,7 +796,8 @@ def _refined_targets(fm: dict) -> list[dict]:
                 reason = "(마커 읽기 실패)"
         out.append({"parse_dir": str(pd.relative_to(VAULT)),
                     "refined": str((pd / "refined.md").relative_to(VAULT)),
-                    "ready": ready, "failed": failed, **({"fail_reason": reason} if failed else {})})
+                    "ready": ready, "failed": failed, "encrypted": encrypted,
+                    **({"fail_reason": reason} if failed else {})})
     return out
 
 
@@ -720,7 +813,7 @@ def cmd_renote_scan(_args) -> int:
         tg = _refined_targets(fm)
         # 붙어 있는 _parse 가 하나라도 있고, 전부가 refined 또는 실패 확정이며, refined 가 하나는 있으면
         # 재작성 재료가 갖춰진 것. 실패 확정 첨부는 renote-read 가 `failed` 로 넘겨 노트에 명시하게 한다.
-        ready = bool(tg) and any(t["ready"] for t in tg) and all(t["ready"] or t["failed"] for t in tg)
+        ready = bool(tg) and any(t["ready"] for t in tg) and all(t["ready"] or t["failed"] or t.get("encrypted") for t in tg)
         # ★ 재검토 루프 가드 (2026-10-16): `renoted:` 가 찍힌 노트는 그 뒤에 refined.md 가 **새로
         #   생기거나 바뀐** 경우에만 다시 집는다. 마커는 "같은 노트를 매 틱 다시 태우지 않게 하는
         #   흔적"이라고 적어 놓고 아무도 읽지 않았다 — refined.md 가 쓰레기(스캔 한글 PDF 의 docling
@@ -745,6 +838,9 @@ def cmd_renote_scan(_args) -> int:
             "examined": examined,
             # 추출 실패로 확정된 첨부 수 — 0 이 아니면 renote 가 노트에 "첨부 N 중 K 추출 실패" 를 적는다.
             "failed": sum(1 for t in tg if t["failed"]),
+            # 암호화로 보관만 하는 첨부 수. 전부가 암호화면 low 가 아니라 n/a + attachment_encrypted 로 바로잡을 대상.
+            "encrypted": sum(1 for t in tg if t.get("encrypted")),
+            "all_encrypted": bool(tg) and all(t.get("encrypted") for t in tg),
             # ★ 붙은 _parse 가 0 = **영원히 ready 가 될 수 없다**(파싱할 파일 자체가 없음).
             #   'refine 대기'와 겉모습이 같아 조용히 영구 잔류한다 — 2026-08-05 실측에서
             #   첨부 0 스레드 3건이 매 보고마다 '파싱오류'로 떴다. 그 오분류는 low 가 아니라
@@ -803,6 +899,8 @@ def cmd_renote_write(args) -> int:
         body = new_body
     today = __import__("datetime").date.today().isoformat()
     out_fm, seen_conf, seen_renoted = [], False, False
+    if getattr(args, "encrypted", False) and not any(l.startswith("attachment_encrypted:") for l in fm_lines):
+        fm_lines = list(fm_lines) + ["attachment_encrypted: true"]
     for l in fm_lines:
         if l.startswith("parse_confidence:"):
             out_fm.append(f"parse_confidence: {args.confidence}"); seen_conf = True
@@ -1022,6 +1120,8 @@ def main(argv=None) -> int:
     # n/a = 파싱할 원본이 애초에 없음(첨부 0 self-forward 등). low(=파싱 실패)와 구분한다 —
     # 섞으면 고칠 수 없는 건이 매일 '파싱오류'로 보고돼 숫자를 오염시킨다(2026-08-05).
     pc.add_argument("--confidence", default="ok", choices=["ok", "low", "n/a"])
+    pc.add_argument("--encrypted", action="store_true",
+                    help="암호화 첨부 보관(attachment_encrypted:true). commit 이 자동 판정하므로 보통 불필요 — 판정기가 못 본 형식용")
     pc.add_argument("--source-missing", dest="source_missing", action="store_true",
                     help="원본 첨부가 0건(포워드에 본문·첨부 미포함) — parse 대상 자체가 없음")
     pc.add_argument("--doc-status", dest="doc_status", default="final", choices=["final", "interim"],
@@ -1041,7 +1141,9 @@ def main(argv=None) -> int:
     prw.add_argument("note")
     prw.add_argument("--body-file", dest="body_file", default="",
                      help="새 본문(생략하면 본문 유지하고 플래그만 갱신)")
-    prw.add_argument("--confidence", default="ok", choices=["ok", "low"])
+    prw.add_argument("--confidence", default="ok", choices=["ok", "low", "n/a"])
+    prw.add_argument("--encrypted", action="store_true",
+                     help="암호화 첨부를 풀지 않고 보관 중(attachment_encrypted:true). 첨부가 전부 암호화면 --confidence n/a 와 함께")
     pcon = sub.add_parser("contacts"); pcon.add_argument("item")
     ple = sub.add_parser("link-event")
     ple.add_argument("event", help="이벤트 노트 stem (= 동반 노트 --name)")

@@ -54,6 +54,14 @@ helper 는 `python3 ~/.claude/skills/brainify/brainify.py <subcommand>` 로 호�
      refined 부재 시 `via: pending-transcription` → docling fallback 금지, parser-drain 대기(전사는 whisper venv 머신=kimbi 전용).
      **선별 게이트**: 폰 녹음은 전사까지 *자동*, PARA 편입은 *이 스킬 실행(=Dr. Ben 지시)* 시점 — 사적·무가치 녹음은 편입 대신 삭제 제안.
      노트 본문에는 전사 전문 덤프 금지(요약·핵심·행동 항목), 전문은 refined.md 가 raw 층으로 보존.
+   - **★ 암호화 첨부는 풀지 않는다 (2026-11-20 신설 — vault CLAUDE.md §암호화 첨부)**: 암호·DRM 이 걸린 첨부(암호 엑셀·워드·PDF·hwp·zip, Fasoo DRM)는 inspect 가 `via: skipped-encrypted`(+`encryption: <종류>`)로 돌려준다. 어떤 파서로도 보내지 않고, **암호를 찾거나 시도하지도 않는다**(메일 본문·다른 스레드·Bitwarden 어디서도). 암호는 보낸 사람의 민감도 표시이고, 풀면 평문 풀텍스트가 동기 폴더와 AI 컨텍스트로 퍼진다.
+     - **노트**: 메일 본문만으로 요약하고 본문에 **"첨부 N건은 암호화 파일 — 풀지 않고 원본만 보관, 첨부 내용 미확인"** 을 적는다. 파일명으로 내용을 추측해 쓰지 않는다.
+     - **commit**: `attachment_encrypted: true` 는 helper 가 **자동으로** 붙인다(모델이 깜빡해도 붙도록 이동 전 경로에서 기계 판정). 첨부가 **전부** 암호화면 `--confidence n/a`, 다른 첨부가 정상 파싱됐으면 그 결과대로(`ok`/`low`). `--via` 에 `skipped-encrypted(<종류>)` 를 포함.
+     - **`low` 가 아니다.** `low` 는 "파서를 고치면 풀린다"는 뜻이라 renote 가 영원히 기다린다. 실측: 2024 CTN 환자 추적 엑셀이 docling `File format not allowed` 로 떨어져 매 드레인 보고마다 '파싱오류 stub' 으로 남았다 — 파일 형식은 `CDFV2 Encrypted`(암호 엑셀)였다. **`File format not allowed`·"본문 0자"를 보면 먼저 `encrypted_detect.py <파일>` 로 암호화 여부부터 가린다.**
+     - **반대 방향 오진도 실측됐다**: 같은 날 방보원 MOU hwp 는 노트에 "Fasoo DRM 가능성"으로 적혀 있었으나 정상 HWP 5.0 이었고(hwp_refine 의 soffice/pandoc 경로가 본문 0자), hwp-mcp `read_hwp_text` 로 전문이 읽혔다. **판정기가 암호화가 아니라고 하면 DRM 탓을 하지 말고 다른 추출 경로를 시도한다.**
+     - **해제는 Dr. Ben 건별 지시로만.** 해제본을 받으면 `_parse/.parse-skipped` 를 지우고 재파싱 → renote.
+     - **본문의 암호 가림**: commit 이 `_thread.md` 의 첨부 암호를 `[암호 가림]` 으로 바꾼다(결과 JSON `passwords_redacted`). 캡처 단계(`gmail-label-actions`)도 같은 규칙으로 가린다. 노트 본문에도 암호를 옮겨 적지 않는다.
+     - 헤드리스도 동일 — 묻지 않고 위대로 commit. 드레인 보고가 새 암호화 보관 노트를 한 번 알린다.
    - **★ xlsx 는 파싱한다 (2026-08-07 개정 — 구 "생략" 정책 폐기)**: 2026-06-07 엔 "명단·시트류는 구조화 데이터 자체가 값이라 full-text 파싱 가치 낮음" 으로 `_parse` 생략을 정했으나, **실측이 반대였다** — vault xlsx 52개 중 50개가 이미 파싱돼 `refined.md` 가 있었고 **노트 51개가 그 풀텍스트를 근거로 쓰였다**. 게다가 `_parse()` 는 `_refined()` 를 먼저 보므로 refined.md 가 있으면 `skipped-xlsx` 분기에 **도달조차 하지 않아**, 정책이 사실상 죽어 있었다. 비용도 근거가 못 된다(xlsx docling 은 수 초 — 방대 PDF 의 30분과 다르다).
      - 따라서 **parser-drain 이 xlsx 를 정상 파싱**하고 brainify 는 그 `refined.md` 를 쓴다.
      - **docling 폴백 = `xlsx_refine.py`** (2nd-brain repo, stdlib only): docling 이 멀쩡한 엑셀을 못 읽는 경우가 실재한다(실측 2건 — `ZeroDivisionError`, `ConversionError`; 둘 다 zip·시트·sharedStrings 정상). 파서 한계이지 파일 결함이 아니므로 `.parse-error` 로 방치하지 않고 stdlib 추출로 `refined.md` 를 만든다(`base_engine: xlsx-stdlib`).
@@ -231,6 +239,7 @@ BRAINIFY_INBOX="$H" python3 brainify.py commit  "<item>" --para … --name … -
      3개 중 hwp 1개만 실패한 노트가 영구 대기했다(RAS6097 과기부 결과보고서).
 2. **재료** — `brainify.py renote-read "<note>"` → 기존 frontmatter·본문 + `refined.md` 전문 + `_thread.md`.
 3. **판단 — 세 갈래.** 후보의 편차가 크므로 기계적으로 다시 쓰지 말 것:
+   - **(선행) 암호화 첨부** — `renote-scan` 의 `all_encrypted: true` 는 붙은 첨부가 전부 암호화 보관(`.parse-skipped` kind: encrypted)이라는 뜻이다. 풀릴 일이 없으므로 `renote-write "<note>" --confidence n/a --encrypted` 로 바로잡는다(본문에 "첨부 내용 미확인" 명시). 일부만 암호화면 암호화분은 종결로 치고 나머지 refined 로 아래 세 갈래를 탄다(`--encrypted` 동반).
    - **본문이 이미 풀텍스트와 부합** (촬영본 source-trail 등 원래 충분했던 노트) → **본문 유지**,
      `renote-write "<note>" --confidence ok` 로 **플래그만 내린다**(`--body-file` 생략).
    - **풀텍스트가 새 사실을 준다** → 요약·핵심을 보강해 `--body-file` 로 교체. **「내 생각」과 사람이 쓴
