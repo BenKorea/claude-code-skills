@@ -46,6 +46,12 @@ OCR 언어 불일치(RapidOCR 기본 chinese)로 한자 쓰레기를 내고 mine
 충분하다). 실측: FutureChem 2015 계약서 13p — docling 64자 vs mineru 13,609자. `--force` 로 소급 재정제 가능.
 반대로 `write` 에서 LLM 이 docling 을 채택했는데 게이트가 mineru 를 가리키면 helper 가 `low` 로 강등한다.
 
+**a″) `diverge` 인데 `content_gate` 가 찍혀 있음 → 결정형 승격 (LLM 0, 2026-11-27 신설).**
+`scan` 이 `action: promote` + `content_gate: {word, num, char, seq}` 로 내려준다. 두 파서의 본문 내용(낱말·숫자·글자)과
+읽는 순서가 사실상 같고 heading 표기 같은 *구조* 만 달라 diverge 가 된 경우다. `promote` 가 docling 을 채택하고
+근거를 `corrections` 에 남긴다. 임계(`REFINE_CONTENT_GATE_*`)는 2026-10-16 이후 LLM 판정 227건으로 보정 — 발동은
+약 8% 로 보수적이다(나머지 diverge 는 실제로 고칠 것이 있는 문서).
+
 **b) `diverge` → 비전검증 후 보정 (이 스킬의 핵심 판단).**
 
 1. `refine.py read "<parse_dir>"` — `verdict`·`metrics`·`details`(`headings_only_in_a`=docling /

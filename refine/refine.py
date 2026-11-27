@@ -94,6 +94,66 @@ def _gate_note(g: dict) -> str:
             f"스캔 한글 문서 OCR 언어 불일치, mineru 채택")
 
 
+# ── 내용 일치 게이트 (2026-11-27 신설) ──────────────────────────────────────────
+# diff.json 의 verdict 는 heading 표기·문단 수 같은 *구조* 로 갈려서 PDF 의 97%(847건 중 823건)가
+# diverge 로 떨어진다(heading_overlap 중앙값 0.11 — 두 파서의 제목 표기가 달라 사실상 통과 불가).
+# 그 전부를 LLM 비전검증에 보내는 대신, 두 파서의 **본문 내용과 읽는 순서가 사실상 같은** 건은
+# 결정형으로 docling 을 채택한다. 기준은 2026-10-16 이후 실제 LLM 판정 227건으로 보정했다:
+# 아래 임계에서 발동 19건(8%), 그중 LLM 이 손댄 9건의 보정 사유는 전부 heading·블록 배치였고
+# 숫자·본문 데이터가 달랐던 건은 없었다. 임계를 낮추면 발동은 늘지만 merged 판정이 섞여 든다
+# (word≥0.85·num≥0.95 → 27건 중 merged 8) — 그래서 보수적으로 잡는다. 줄어드는 양은 작고(약 8%),
+# 나머지 diverge 는 LLM 이 실제로 고칠 것이 있는 문서다(같은 표본에서 약 85% 가 보정됨).
+_CG_WORD = float(os.environ.get("REFINE_CONTENT_GATE_WORD", "0.90"))   # 낱말 다중집합 일치
+_CG_NUM = float(os.environ.get("REFINE_CONTENT_GATE_NUM", "0.98"))     # 숫자 토큰 일치(본문 전체)
+_CG_CHAR = float(os.environ.get("REFINE_CONTENT_GATE_CHAR", "0.93"))   # 글자 다중집합 일치
+_CG_SEQ = float(os.environ.get("REFINE_CONTENT_GATE_SEQ", "0.90"))     # 낱말 순서 일치(읽는 순서)
+_CG_MIN_CHARS = 200                                                    # 너무 짧은 문서는 판단 유보
+_CG_MARKUP_RE = re.compile(r"<!--.*?-->|<[^>]+>|!\[[^\]]*\]\([^)]*\)", re.S)
+_CG_SYNTAX_RE = re.compile(r"[#|*_`>\-=~\\$]+")
+
+
+def _cg_norm(md: str) -> str:
+    return _CG_SYNTAX_RE.sub(" ", _CG_MARKUP_RE.sub(" ", md or ""))
+
+
+def _cg_overlap(a: list, b: list) -> float:
+    from collections import Counter
+    ca, cb = Counter(a), Counter(b)
+    tot = max(sum(ca.values()), sum(cb.values()))
+    return sum((ca & cb).values()) / tot if tot else 1.0
+
+
+def _content_gate(pd: pathlib.Path) -> dict | None:
+    """두 파서의 본문이 내용·순서 모두 사실상 같으면 지표 dict, 아니면 None."""
+    import difflib
+    docling = _load(pd / "docling.json")
+    mineru = _load(pd / "mineru.json")
+    if not docling or not mineru or docling.get("via") == "error":
+        return None
+    na, nb = _cg_norm(docling.get("markdown", "")), _cg_norm(mineru.get("markdown", ""))
+    ca, cb = re.sub(r"\s+", "", na), re.sub(r"\s+", "", nb)
+    if len(ca) < _CG_MIN_CHARS:
+        return None
+    char = _cg_overlap(list(ca), list(cb))
+    if char < _CG_CHAR:
+        return None
+    word = _cg_overlap(re.findall(r"[0-9A-Za-z가-힣]{2,}", na), re.findall(r"[0-9A-Za-z가-힣]{2,}", nb))
+    num = _cg_overlap(re.findall(r"\d+(?:[.,]\d+)*", na), re.findall(r"\d+(?:[.,]\d+)*", nb))
+    if word < _CG_WORD or num < _CG_NUM:
+        return None
+    ta = re.findall(r"[0-9A-Za-z가-힣]+", na)[:6000]
+    tb = re.findall(r"[0-9A-Za-z가-힣]+", nb)[:6000]
+    seq = difflib.SequenceMatcher(None, ta, tb, autojunk=False).ratio()
+    if seq < _CG_SEQ:
+        return None
+    return {"word": round(word, 3), "num": round(num, 3), "char": round(char, 3), "seq": round(seq, 3)}
+
+
+def _content_note(g: dict) -> str:
+    return (f"내용 일치 게이트: 두 파서 본문 일치(낱말 {g['word']}·숫자 {g['num']}·글자 {g['char']}·"
+            f"순서 {g['seq']}) — 구조 표기차만의 diverge, 비전검증 없이 docling 채택")
+
+
 def _load(p: pathlib.Path) -> dict | None:
     try:
         return json.loads(p.read_text(encoding="utf-8"))
@@ -158,7 +218,9 @@ def cmd_scan(args) -> int:
         verdict, _ = _verdict(pd)
         # diverge 라도 한글 비율 게이트가 발동하면 LLM 없이 결정형 promote(mineru 채택)로 내린다.
         gate = _hangul_gate(pd) if (verdict == "diverge" and not done) else None
-        needs_llm = (verdict == "diverge") and not done and gate is None
+        # 한글 게이트가 없고 두 파서 내용·순서가 같으면 역시 결정형 promote(docling 채택).
+        cgate = _content_gate(pd) if (verdict == "diverge" and not done and gate is None) else None
+        needs_llm = (verdict == "diverge") and not done and gate is None and cgate is None
         items.append({
             "parse_dir": str(pd.relative_to(VAULT)),
             "source": str(_source_of(pd).relative_to(VAULT)),
@@ -168,6 +230,7 @@ def cmd_scan(args) -> int:
             "refined": done,
             "needs_llm": needs_llm,
             "hangul_gate": ({"docling": gate["docling"], "mineru": gate["mineru"]} if gate else None),
+            "content_gate": cgate,
             "action": "skip(done)" if done else ("refine" if needs_llm else "promote"),
         })
     pending = [i for i in items if not i.get("refined") and i.get("status") != "no-extract"]
@@ -243,7 +306,13 @@ def cmd_promote(args) -> int:
         print(json.dumps(res, ensure_ascii=False)); return 0
     md = primary.get("markdown", "")
     conf = _effective_confidence(md, "ok", force_low=(primary.get("via") == "error"))
-    res = _write_refined(pd, primary.get("via", engine_file.removesuffix(".json")), [], md, conf)
+    # diverge 인데 여기 왔다면 scan 의 내용 일치 게이트를 통과한 것 — 그 근거를 corrections 에 남긴다.
+    notes = []
+    if _verdict(pd)[0] == "diverge":
+        cg = _content_gate(pd)
+        if cg:
+            notes.append(_content_note(cg))
+    res = _write_refined(pd, primary.get("via", engine_file.removesuffix(".json")), notes, md, conf)
     print(json.dumps(res, ensure_ascii=False)); return 0
 
 
