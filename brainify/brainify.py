@@ -289,6 +289,64 @@ def _item_parsing(item: pathlib.Path) -> bool:
     return item.is_file() and _parsing_now(item)
 
 
+# ── parser-drain 대기열 감지 (2026-12-08 신설) ──────────────────────────────────
+# `_parsing_now()` 는 **이미 손댄** 파일만 잡는다(`_parse/` 가 있어야 한다). 대기열에서 차례를
+# 기다리는 파일은 `_parse/` 가 아직 없어 못 잡고, 도착 시각 grace(15분)만 남는다. 실측(2026-12-08):
+# 옛 메일 6건이 한꺼번에 들어왔는데 parser-drain 이 zip 하나에 15분을 쓰는 사이 뒤에 줄 선
+# PDF·xlsx 의 grace 가 닫혀 stub(parse_confidence:low)으로 커밋됐다 — 그동안 헤드리스가 같은
+# 항목으로 6번 불렸다. 그래서 시계에 **상태**를 더한다:
+#   대기 = 도착 직후(grace) OR (parser-drain 이 지금 돌고 있음 AND 이 파일의 종결 산출물이 아직 없음)
+# 영구 대기 방지: 잠금이 풀리면(틱 종료) 대기 끝, 도는 중이어도 도착 후 PARSE_WAIT_MAX_SECONDS 를
+# 넘기면 끝 — 그 뒤는 기존 폴백(docling/skipped-xlsx → low) 으로 떨어진다.
+PARSE_WAIT_MAX_SECONDS = int(os.environ.get("BRAINIFY_PARSE_WAIT_MAX_SECONDS", "21600"))
+
+
+def _awaiting_drain(host_path: pathlib.Path) -> bool:
+    if _fresh(host_path):
+        return True
+    pd = host_path.parent / (host_path.name + "_parse")
+    if any((pd / t).exists() for t in _TERMINAL):
+        return False
+    try:
+        if (time.time() - host_path.stat().st_mtime) >= PARSE_WAIT_MAX_SECONDS:
+            return False
+    except OSError:
+        return False
+    return _parser_drain_running()
+
+
+def _pending_drain(host_path: pathlib.Path) -> bool:
+    """`_parse()` 가 이 파일에 `via: pending-drain` 을 낼 것인가 — 파서를 돌리지 않는 값싼 판정.
+    scan 이 이 값을 실어 보내 brain-drain 이 **Claude 를 부르기 전에** 항목을 건너뛴다.
+    `_parse()` 의 분기 순서와 어긋나면 안 된다(거기서 pending-drain 을 내는 자리마다 여기도 True)."""
+    if _refined(host_path) is not None:
+        return False
+    if _parsing_now(host_path):
+        return True
+    if _encrypted_kind(host_path):
+        return False
+    ext = host_path.suffix.lower()
+    if ext in AUDIO or ext in IMAGE:
+        return False
+    if ext == ".zip":
+        return not (host_path.parent / (host_path.name + "_parse") / ".parse-error").exists()
+    if ext in (".xlsx", ".xls"):
+        return _awaiting_drain(host_path)
+    if _is_bulk(host_path)[0] or ext in (".hwp", ".hwpx"):
+        return False
+    return _awaiting_drain(host_path)
+
+
+def _item_pending(item: pathlib.Path) -> bool:
+    """항목에 parser-drain 을 기다려야 하는 첨부가 하나라도 있는가."""
+    try:
+        if item.is_dir():
+            return any(_pending_drain(a) for a in item.iterdir() if a.is_file() and a.suffix.lower() in PARSEABLE)
+        return item.is_file() and _pending_drain(item)
+    except Exception:
+        return False                      # 판정 실패는 대기로 치지 않는다(조용한 영구 대기 방지)
+
+
 # ── 암호화 첨부 (2026-11-20 신설) ──────────────────────────────────────────────
 # 암호·DRM 이 걸린 첨부는 **풀지 않는다**(vault CLAUDE.md §암호화 첨부). 암호는 보낸 사람의 민감도
 # 표시이고(환자 자료·개인정보), 풀면 평문 풀텍스트가 동기 폴더와 AI 컨텍스트로 퍼진다. 그래서 이것은
@@ -380,9 +438,9 @@ def _parse(host_path: pathlib.Path) -> dict:
         return {"via": "pending-drain", "markdown": "",
                 "reason": "zip — parser-drain zip 루프 대기(구성원 추출·파싱 후 refined.md 집계). docling 직접 불가"}
     if host_path.suffix.lower() in (".xlsx", ".xls"):                 # 데이터 스프레드시트 — docling 불요, parser-drain 이 정식 파싱(refined.md)
-        if _fresh(host_path):
+        if _awaiting_drain(host_path):
             return {"via": "pending-drain", "markdown": "",
-                    "reason": "도착 직후 — parser-drain 다음 틱 대기(xlsx/xls 정식 파싱, 레이스 방지)"}
+                    "reason": "도착 직후이거나 parser-drain 대기열 — 파싱 후 다음 틱에 처리(xlsx/xls 정식 파싱, 레이스 방지)"}
         return {"via": "skipped-xlsx", "markdown": "", "reason": "데이터 스프레드시트(zipfile→sharedStrings 경량 추출로 파악)"}
     bulk, reason = _is_bulk(host_path)                                # 방대 reference — auto-parse 제외
     if bulk:
@@ -401,9 +459,9 @@ def _parse(host_path: pathlib.Path) -> dict:
         return {"via": "error", "markdown": "", "error": "hwp_refine 실행됐으나 refined.md 없음"}
     # 방금 도착한 파일 — parser-drain 이 아직 못 봤을 뿐인데 인라인 docling(단일엔진·무검증)으로
     # 미리 처리하면 parse_confidence:low 오탐(=타이밍 레이스)이 뜬다. 다음 틱까지 대기.
-    if _fresh(host_path):
+    if _awaiting_drain(host_path):
         return {"via": "pending-drain", "markdown": "",
-                "reason": "도착 직후 — parser-drain 다음 틱 대기(레이스 방지)"}
+                "reason": "도착 직후이거나 parser-drain 대기열 — 파싱 후 다음 틱에 처리(레이스 방지)"}
     cmd = [
         "docker", "run", "--rm", "-u", f"{os.getuid()}:{os.getgid()}",
         "-v", f"{VAULT}:/home/user/projects/2nd-brain-vault",
@@ -442,12 +500,14 @@ def _items() -> list[dict]:
                 out.append({"item": p.name, "kind": "thread",
                             "identifier": fm.get("gmail_thread_id", ""),
                             "message_count": _msg_count(p / "_thread.md"),
-                            "parsing": _item_parsing(p)})   # parser-drain 진행 중 — brain-drain 은 이 항목을 이번 틱에 집지 않는다
+                            "parsing": _item_parsing(p),    # parser-drain 진행 중 — brain-drain 은 이 항목을 이번 틱에 집지 않는다
+                            "pending_drain": _item_pending(p)})   # 파싱 대기열 — 위와 같이 건너뛴다(Claude 호출 전, 2026-12-08)
         elif p.is_file() and p.suffix.lower() in PARSEABLE:
             out.append({"item": p.name, "kind": "file",
                         "identifier": "sha:" + _sha256(p),
                         "message_count": 0,
-                        "parsing": _item_parsing(p)})
+                        "parsing": _item_parsing(p),
+                        "pending_drain": _item_pending(p)})
     return out
 
 
