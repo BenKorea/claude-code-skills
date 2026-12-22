@@ -21,3 +21,6 @@ Thumbs.db
 .env.local
 credentials*.json
 client_secret*.json
+
+# 하니스가 만드는 임시 휴지통
+.trash/

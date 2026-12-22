@@ -554,10 +554,20 @@ def cmd_inspect(args) -> int:
     return 0
 
 
-def _slug(s: str, n: int = 60) -> str:
+def _slug(s: str, n: int = 72) -> str:
+    """파일명 정리 + 길이 제한. 넘치면 **내용부를 줄이고 끝 꼬리표는 지킨다.**
+
+    끝 `_` 뒤의 짧은 토막(≤12자, 예: `_selffwd`)은 분류 꼬리표라 잘리면 뜻이 깨진다.
+    2026-12-13: 예전엔 `s[:60]` 로 꼬리를 잘라 `_selff`·`_se`·`_` 로 끝나는 이름 ~240건이 생겼다.
+    """
     s = re.sub(r"\s+", "-", (s or "").strip())
     s = re.sub(r'[\\/:*?"<>|]', "", s).strip("-. ")
-    return s[:n] or "untitled"
+    if len(s) <= n:
+        return s or "untitled"
+    head, sep, tail = s.rpartition("_")
+    if sep and head and 0 < len(tail) <= 12:
+        return f"{head[: n - len(tail) - 1].rstrip('-._ ')}_{tail}"
+    return s[:n].rstrip("-._ ")
 
 
 def _move_into(src: pathlib.Path, dst: pathlib.Path) -> None:
